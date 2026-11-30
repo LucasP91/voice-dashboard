@@ -1,6 +1,6 @@
 // Voice dashboard client. Static site: state lives in this device's localStorage.
 // All stored/model-provided text is inserted with textContent (never innerHTML).
-import { MAX_WIDGETS, applyActions, bridgeClient, isSheetAction, isTodoAction, localParse, normalizeAll, sheetClient } from './logic.js?v=__BUILD__';
+import { MAX_WIDGETS, applyActions, bridgeClient, groupDue, isSheetAction, isTodoAction, localParse, normalizeAll, sheetClient } from './logic.js?v=__BUILD__';
 
 // Safari before 14 lacks replaceChildren, which every render uses.
 if (!Element.prototype.replaceChildren) {
@@ -245,7 +245,46 @@ function buildClaude(w) {
   return card(w, 'duet-card claude-card', body(list), el('p', { class: 'duet-foot', text: foot }));
 }
 
-const BUILDERS = { clock: buildClock, timer: buildTimer, note: buildNote, checklist: buildChecklist, weather: buildWeather, todo: buildTodo, claude: buildClaude };
+const STATUS_WORDS = { missing: 'Missing', submitted: 'Submitted', late: 'Submitted late', graded: 'Graded', excused: 'Excused', redo: 'Redo', done: 'Done' };
+
+function buildCanvas(w) {
+  const { state, data, error } = canvasInfo;
+  const time = (iso) => new Date(iso).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const date = (iso) => new Date(iso).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+  const row = (i, missing) => {
+    const when = !i.due ? '' : missing ? `Was due ${date(i.due)}, ${time(i.due)}` : time(i.due);
+    const word = STATUS_WORDS[i.status];
+    const inner = [
+      el('span', { class: 'due-main' },
+        el('span', { class: 'due-title', text: i.title }),
+        el('span', { class: 'due-meta', text: [when, i.course].filter(Boolean).join(' · ') }),
+        word && !missing ? el('span', { class: `due-status is-${i.status}`, text: word }) : null),
+    ];
+    return el('li', { class: missing ? 'due-item is-missing' : 'due-item' },
+      i.url ? el('a', { class: 'due-row', href: i.url, target: '_blank', rel: 'noopener noreferrer' }, ...inner) : el('div', { class: 'due-row' }, ...inner));
+  };
+
+  let main;
+  if (!bridge) main = el('p', { class: 'todo-empty', text: 'This needs your computer. Set up Claude on your computer in Settings first.' });
+  else if (!data) main = el('p', { class: state === 'error' ? 'due-error' : 'todo-empty', text: state === 'error' ? error : 'Checking Canvas…' });
+  else if (data.off) main = el('p', { class: 'todo-empty', text: 'Canvas is off because the bridge’s access is set to “web”.' });
+  else if (!data.configured) main = el('p', { class: 'todo-empty', text: 'Canvas isn’t set up yet. On your computer, double-click set-canvas-token.cmd in the bridge folder.' });
+  else {
+    const groups = groupDue(data);
+    main = groups.length
+      ? el('div', { class: 'due-groups', role: 'region', 'aria-label': 'Canvas work', tabindex: '0' }, ...groups.map((g) => el('section', { 'aria-label': g.label },
+        el('h3', { class: g.label === 'Missing' ? 'due-day is-missing' : 'due-day', text: g.label }),
+        el('ul', { class: 'due-list' }, ...g.items.map((i) => row(i, g.label === 'Missing'))))))
+      : el('p', { class: 'todo-empty', text: 'Nothing due in the next 7 days.' });
+  }
+  const notes = data?.configured ? data.notes.map((n) => el('p', { class: 'duet-foot', text: n })) : [];
+  return card(w, 'duet-card canvas-card', body(main), ...notes,
+    el('div', { class: 'todo-foot' },
+      el('span', { id: 'canvas-checked', role: 'status', text: canvasChecked() }),
+      bridge ? el('button', { id: 'canvas-refresh', class: 'btn', type: 'button', text: 'Refresh', 'aria-label': 'Refresh Canvas', onclick: () => loadCanvas() }) : null));
+}
+
+const BUILDERS = { canvas: buildCanvas, clock: buildClock, timer: buildTimer, note: buildNote, checklist: buildChecklist, weather: buildWeather, todo: buildTodo, claude: buildClaude };
 
 // ---------- "Add a card" tray ----------
 // Cards that are ready as they are get added straight away. Cards that need words (a note, a city,
@@ -253,6 +292,7 @@ const BUILDERS = { clock: buildClock, timer: buildTimer, note: buildNote, checkl
 const CATALOG = [
   { type: 'todo', label: 'To-do list', single: true, widget: { type: 'todo' } },
   { type: 'claude', label: 'Claude & Duet', single: true, widget: { type: 'claude' } },
+  { type: 'canvas', label: 'Due soon (Canvas)', single: true, widget: { type: 'canvas' } },
   { type: 'clock', label: 'Clock', widget: { type: 'clock', title: 'Clock' } },
   { type: 'timer', label: '5-minute timer', widget: { type: 'timer', title: 'Timer', seconds: 300 } },
   { type: 'weather', label: 'Weather', prompt: 'Weather in ', hint: 'Type or say a city, then Send.' },
@@ -558,6 +598,7 @@ function runActions(actions) {
   if (sheet && (actions || []).some((a) => a.op === 'add' && (a.widget?.type === 'todo' || a.widget?.type === 'claude'))) syncSheet();
   save();
   render();
+  if ((actions || []).some((a) => a.op === 'add' && a.widget?.type === 'canvas')) loadCanvas();
   const sheetOps = (actions || []).filter(isSheetAction);
   if (sheet && sheetOps.length) {
     pending.push(...sheetOps);
@@ -669,6 +710,49 @@ function setBridgeStatus(state, text = '') {
   syncChip();
 }
 
+// ---------- Canvas (the Due soon card), read through the computer ----------
+// Kept in memory only: nothing from Canvas is stored on this device.
+const CANVAS_POLL_MS = 5 * 60_000;
+let canvasInfo = { state: 'idle', data: null, error: '', at: 0 };
+let canvasBusyWith = null;
+
+function canvasChecked() {
+  const { state, data, error, at } = canvasInfo;
+  const when = at ? new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '';
+  if (state === 'loading') return data ? 'Checking…' : '';
+  if (state === 'error' && data) return `⚠ ${error} Last checked ${when}.`;
+  return state === 'ok' && data?.configured ? `Checked ${when}` : '';
+}
+
+async function loadCanvas() {
+  if (!bridge || canvasBusyWith === bridge || !widgets.some((w) => w.type === 'canvas')) return;
+  const client = bridge;
+  canvasBusyWith = client;
+  const shown = () => JSON.stringify([canvasInfo.data, !canvasInfo.data && canvasInfo.error, new Date().toDateString()]);
+  const before = canvasInfo.drawn;
+  canvasInfo = { ...canvasInfo, state: 'loading' };
+  const foot = $('#canvas-checked');
+  if (foot) foot.textContent = canvasChecked();
+  try {
+    const data = await client.canvas();
+    if (client !== bridge) return; // disconnected, or a different computer
+    canvasInfo = { ...canvasInfo, state: 'ok', data, error: '', at: Date.now() };
+    setBridgeStatus('ok'); // the computer answered, so it's reachable
+  } catch (err) {
+    if (client !== bridge) return;
+    canvasInfo = { ...canvasInfo, state: 'error', error: err.message };
+  } finally {
+    if (canvasBusyWith === client) canvasBusyWith = null;
+  }
+  canvasInfo.drawn = shown();
+  if (canvasInfo.drawn !== before) {
+    if (document.activeElement?.id === 'canvas-refresh') focusAfterRender = '#canvas-refresh';
+    render(); // only when something changed, so the list keeps its scroll position
+  } else if ($('#canvas-checked')) $('#canvas-checked').textContent = canvasChecked();
+}
+
+function resetCanvas() { canvasInfo = { state: 'idle', data: null, error: '', at: 0 }; }
+
 async function pingBridge() {
   if (!bridge) { setBridgeStatus('off'); return; }
   const client = bridge;
@@ -767,6 +851,7 @@ async function decideApproval(asked, approvalId, allow) {
 
 function disconnectBridge() {
   bridge = null;
+  resetCanvas();
   store.del('vd:bridge');
   setBridgeStatus('off');
   render();
@@ -878,6 +963,7 @@ $('#settings-form').addEventListener('submit', (e) => {
 
   if (newBridge) {
     bridge = newBridge;
+    resetCanvas();
     store.set('vd:bridge', JSON.stringify({ url: bUrl, token: bToken }));
     setBridgeStatus('busy');
     bridge.ping().then(
@@ -885,6 +971,7 @@ $('#settings-form').addEventListener('submit', (e) => {
       (err) => { if (bridge === newBridge) { setBridgeStatus('error', err.message); setTranscript(`Couldn’t reach your computer: ${err.message}`); } },
     );
     render();
+    loadCanvas();
   } else if (bridgeChanged) {
     disconnectBridge();
   }
@@ -1050,7 +1137,7 @@ async function keepAwake() {
   try { if ('wakeLock' in navigator) await navigator.wakeLock.request('screen'); } catch { /* not allowed right now */ }
 }
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') { keepAwake(); syncSheet(); pingBridge(); }
+  if (document.visibilityState === 'visible') { keepAwake(); syncSheet(); pingBridge(); loadCanvas(); }
 });
 
 applyAurora();
@@ -1068,6 +1155,8 @@ else for (const q of unfinished) followQuestion(q.asked);
 render();
 pingBridge();
 setInterval(() => { if (document.visibilityState === 'visible') pingBridge(); }, BRIDGE_PING_MS);
+loadCanvas();
+setInterval(() => { if (document.visibilityState === 'visible') loadCanvas(); }, CANVAS_POLL_MS);
 setInterval(tick, 1000);
 syncSheet();
 setInterval(() => { if (document.visibilityState === 'visible') syncSheet(); }, SHEET_POLL_MS);

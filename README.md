@@ -3,7 +3,7 @@
 A voice-controlled touch dashboard for an iPad, hosted as a static site on GitHub Pages:
 **https://lucasp91.github.io/voice-dashboard/**. It uses the same Aurora background and colours as the portfolio site.
 
-- **Widgets:** to-do list, Claude ("Claude, …" and "Duet, …" questions in one card, each labelled), clock, timer, weather (Open-Meteo, no key), note, checklist.
+- **Widgets:** to-do list, Claude ("Claude, …" and "Duet, …" questions in one card, each labelled), Due soon (Canvas), clock, timer, weather (Open-Meteo, no key), note, checklist.
 - **Voice:** tap the mic and speak (Safari's built-in speech recognition). GitHub Pages is HTTPS, so the mic just works.
 - **Claude, …:** quick answers in a few seconds from Claude Code on your computer, on your Claude subscription (no API key). See below.
 - **Commands:** a built-in parser handles the common phrases (to-dos, timers, weather, moving cards).
@@ -20,6 +20,7 @@ A voice-controlled touch dashboard for an iPad, hosted as a static site on GitHu
 | "Remove milk from my to-do list" | Deletes a task |
 | "Clear the completed tasks" | Deletes ticked tasks |
 | "Set a timer for 10 minutes", "Weather in London", "Add a clock", "Note: …" | Other widgets |
+| "Show my assignments" | Adds the Due soon (Canvas) card |
 | "Remove the clock", "Clear the dashboard" | Removes widgets |
 | "Move the clock to the top", "Put the to-do list at the end", "Move the weather left" | Reorders cards |
 | **"Claude, …"** / "Hey Claude, …" (anything after it) | Asks Claude on your computer; the answer appears on the Claude card in a few seconds |
@@ -27,8 +28,8 @@ A voice-controlled touch dashboard for an iPad, hosted as a static site on GitHu
 
 Cards can also be moved by dragging the ⠿ handle, or by tapping it for ◀ ▶ buttons.
 
-**Add a card**, under the cards, lists what you can still add. To-do and Duet appear only while they're not on the
-dashboard. Clock and 5-minute timer are added straight away. Weather, Note and Checklist start the command in the box
+**Add a card**, under the cards, lists what you can still add. To-do, Claude & Duet, and Due soon appear only while
+they're not on the dashboard. Clock and 5-minute timer are added straight away. Weather, Note and Checklist start the command in the box
 below so you can type or say the rest.
 
 ### "Duet, …"
@@ -64,7 +65,11 @@ What Claude can do from the bridge (`"access"` in the bridge's `config.json`):
 **Always blocked:**
 - a shell;
 - unrelated servers (Chrome DevTools, Blender, Higgsfield…);
-- reads and writes outside your folders without asking (AppData, `.ssh`, `.claude`, the bridge's own folder);
+- the bridge's own folder (`.voice-dashboard-bridge`), where the tokens are. Requests to open it, or to search from a
+  folder above it, are refused and never shown as an Allow box;
+- anything outside your folders, unless you allow it;
+- requests too long to show in full (more than 20,000 characters in one field, or 40 fields). The Allow box never cuts
+  anything short;
 - files that look like secrets (`.env`, keys, certificates, password databases), even inside your folders.
 
 Claude runs in an empty folder. Questions run in the background on the computer, and the dashboard checks in every 1.5 s,
@@ -92,6 +97,30 @@ computer switched on with the bridge running.
 
 To start the bridge when you log in to Windows, put a shortcut to `bridge/start-bridge.cmd` in the Startup folder
 (Win+R → `shell:startup`). `tailscale serve --bg` keeps running by itself.
+
+## Canvas (read-only)
+
+With a Canvas API token, "Claude, what's due this week?" and "Claude, what did I get on my last lab?" work, and the
+**Due soon** card shows missing work and the next 7 days. It needs the bridge above, with `"access"` set to `"ask"` or `"read"`.
+
+1. Activate the token in Canvas if your university requires it, and check that its rules allow this use.
+2. Double-click `bridge/set-canvas-token.cmd` and paste the token. It stays hidden, is checked with Canvas, and is saved only
+   if it works. The bridge uses it straight away.
+3. On the dashboard: **Add a card → Due soon (Canvas)**.
+
+Tokens expire. When Canvas stops accepting yours, run step 2 again with a new one. To remove it from the computer:
+`node bridge/set-canvas-token.mjs --remove` (and delete it in Canvas to cancel it).
+
+**What limits it** (a Canvas token can usually do anything your account can, so these limits are in code, in `bridge/canvas.mjs`):
+- Only `GET` requests, only to the paths in `ALLOWED_PATHS`: your profile (to check the token), courses, due dates, missing
+  work, assignments, grades and announcements. It can't submit, post or message, or look up classmates or your inbox.
+- Only to `https://canvas.wpi.edu` (`DEFAULT_CANVAS_URL`, or `CANVAS_URL`). Redirects, and "next page" links to other sites, are refused.
+- The token is stored unencrypted in `%USERPROFILE%\.voice-dashboard-bridge\canvas.json`, outside this repo. It never goes to
+  the iPad, GitHub or Claude.
+
+**Where the results go:** when you ask "Claude, …", the Canvas results it looks up (including grades) go to Claude. The Due
+soon card gets its list straight from the bridge and doesn't use Claude. The list is kept in memory, not saved on the iPad,
+but Claude's answers, like all its answers, are saved on the Claude card.
 
 ## Google Sheet sync (Claude Duet)
 
@@ -160,7 +189,7 @@ Send Duet something like:
 
 ```powershell
 npm run dev    # preview at http://localhost:5180, with a mock sheet at /mock-sheet (secret: test-secret)
-npm test       # parser, actions, Apps Script, sheet-client and bridge tests
+npm test       # parser, actions, Apps Script, sheet-client, bridge and Canvas tests
 npm run bridge # the Claude bridge (the dashboard on localhost can use http://127.0.0.1:5190)
 ```
 

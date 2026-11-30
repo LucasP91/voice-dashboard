@@ -1,9 +1,9 @@
 // Pure dashboard logic (no DOM): widget validation, actions, the offline command parser, and the Claude prompt.
 // Kept separate from app.js so it can be tested in Node.
 
-export const TYPES = new Set(['clock', 'timer', 'note', 'checklist', 'weather', 'todo', 'duet', 'claude']);
+export const TYPES = new Set(['clock', 'timer', 'note', 'checklist', 'weather', 'todo', 'duet', 'claude', 'canvas']);
 export const MAX_QUESTIONS = 20;
-const SINGLE = { todo: 'To-do', claude: 'Claude' }; // widgets there can only be one of
+const SINGLE = { todo: 'To-do', claude: 'Claude', canvas: 'Due soon' }; // widgets there can only be one of
 // The Claude card holds both kinds of question: "Claude, …" (items, answered by the computer) and
 // "Duet, …" (duet, answered through the sheet). 'duet' is only kept to read dashboards saved before they merged.
 export const MAX_WIDGETS = 24;
@@ -23,7 +23,8 @@ function normalizeApproval(a) {
   return {
     id: str(a?.id, 40),
     title: str(a?.title, 120) || 'Claude wants to do something',
-    fields: (Array.isArray(a?.fields) ? a.fields : []).slice(0, 12).map((f) => [str(f?.[0], 40), str(f?.[1], 2100)]).filter((f) => f[1]),
+    // never cut short: what you allow must be what you saw (the bridge refuses anything too long to show)
+    fields: (Array.isArray(a?.fields) ? a.fields : []).map((f) => [String(f?.[0] ?? ''), String(f?.[1] ?? '')]).filter((f) => f[1]),
   };
 }
 
@@ -281,6 +282,10 @@ export function localParse(text, widgets = []) {
       : { reply: `I couldn't find “${m[1]}” on your to-do list.`, actions: [] };
   }
 
+  if (/^(?:please\s+)?(?:add|show|open)\s+(?:me\s+)?(?:my\s+|the\s+|a\s+)?(?:canvas|assignments|homework|due soon)(?:\s+card)?$/i.test(clean)) {
+    return { reply: 'Due soon card ready.', actions: [{ op: 'add', widget: { type: 'canvas' } }] };
+  }
+
   if (RE.todoShow.test(clean)) return { reply: 'To-do list ready.', actions: [{ op: 'add', widget: { type: 'todo' } }] };
 
   m = clean.match(RE.todoDone) || clean.match(RE.todoDone2);
@@ -328,6 +333,51 @@ export function localParse(text, widgets = []) {
   return { reply: "I didn't catch that. Start with “Claude,” for a quick answer, “Duet,” to send it to Claude Duet, or try “add milk to my to-do list”.", actions: [] };
 }
 
+// ---------- Canvas: the Due soon card ----------
+const CANVAS_STATUS = new Set(['todo', 'missing', 'submitted', 'late', 'graded', 'excused', 'redo', 'done']);
+
+function normalizeCanvasItems(items) {
+  return (Array.isArray(items) ? items : []).slice(0, 100).map((i) => ({
+    title: str(i?.title, 200).trim() || 'Untitled',
+    course: str(i?.course, 120).trim(),
+    due: Number.isNaN(Date.parse(i?.due)) ? '' : new Date(i.due).toISOString(),
+    status: CANVAS_STATUS.has(i?.status) ? i.status : 'todo',
+    url: /^https:\/\//i.test(i?.url || '') ? str(i.url, 500) : '', // only ever link to a secure page
+  }));
+}
+
+export function normalizeCanvas(d) {
+  return {
+    configured: d?.configured === true,
+    off: d?.off === true,
+    missing: normalizeCanvasItems(d?.missing),
+    upcoming: normalizeCanvasItems(d?.upcoming).filter((i) => i.due),
+    notes: (Array.isArray(d?.notes) ? d.notes : []).slice(0, 3).map((n) => str(n, 200)),
+  };
+}
+
+/** [{ label, items }]: Missing first, then one group per day (Today, Tomorrow, Wednesday, Dec 2, …). */
+export function groupDue(data, now = new Date()) {
+  const dayOf = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const today = dayOf(now);
+  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
+  const groups = [];
+  const missing = [...data.missing, ...data.upcoming.filter((i) => i.status === 'missing')];
+  if (missing.length) groups.push({ label: 'Missing', items: missing });
+  const days = new Map();
+  for (const i of data.upcoming) {
+    const day = dayOf(new Date(i.due));
+    if (i.status === 'missing' || day < today) continue;
+    days.set(day, [...(days.get(day) || []), i]);
+  }
+  for (const [day, items] of [...days].sort((a, b) => a[0] - b[0])) {
+    const label = day === today ? 'Today' : day === tomorrow ? 'Tomorrow'
+      : new Date(day).toLocaleDateString([], { weekday: 'long', month: 'short', day: 'numeric' });
+    groups.push({ label, items: items.sort((a, b) => a.due.localeCompare(b.due)) });
+  }
+  return groups;
+}
+
 // ---------- Claude on your computer (bridge/claude-bridge.mjs) ----------
 // The bridge runs Claude Code, signed in with your Claude subscription, so no API key is involved.
 export class BridgeError extends Error {}
@@ -364,6 +414,13 @@ export function bridgeClient({ url, token, fetchImpl = (...a) => fetch(...a) }) 
   return {
     /** Checks the bridge is up and the token is right. */
     async ping() { return post({ op: 'ping' }, 10_000); },
+    /** Canvas work for the Due soon card: { configured, off?, missing, upcoming, notes }. */
+    async canvas() {
+      try { return normalizeCanvas(await post({ op: 'canvas' }, 60_000)); } catch (err) {
+        // a bridge from before Canvas was added doesn't know this request
+        throw err.message === 'Bad request' ? new BridgeError('Restart the bridge on your computer to use Canvas.') : err;
+      }
+    },
     /** Starts answering in the background. id: the question's "asked" time. */
     async start(id, text, history = []) {
       return post({ op: 'start', id, text: str(text, 1000), history: history.slice(-3).map((h) => ({ text: str(h.text, 500), answer: str(h.answer, 2000) })) }, 20_000);

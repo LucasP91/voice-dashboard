@@ -35,10 +35,14 @@ test('bridge: "ask" access reads freely and sends every other tool to the dashbo
 
 test('bridge: approval requests read clearly', () => {
   assert.deepEqual(describeTool('mcp__claude_ai_Gmail__send_message', { to: ['sam@example.com'], subject: 'Hi', body: 'Hello\nLucas' }),
-    { title: 'Send an email (Gmail)', fields: [['To', 'sam@example.com'], ['Subject', 'Hi'], ['Message', 'Hello\nLucas']] });
+    { title: 'Send an email (Gmail)', fields: [['To', 'sam@example.com'], ['Subject', 'Hi'], ['Message', 'Hello\nLucas']], tooLong: false });
   assert.equal(describeTool('Edit', { file_path: 'C:/a.txt', old_string: 'x', new_string: 'y' }).fields[0][0], 'File');
   assert.equal(describeTool('mcp__claude_ai_Google_Sheets__new_thing', {}).title, 'Sheets: new thing');
-  assert.equal(describeTool('Write', { content: 'x'.repeat(5000) }).fields[0][1].length, 2001);
+  // shown in full, or marked too long to approve: never cut short
+  const long = describeTool('Write', { content: 'x'.repeat(5000) });
+  assert.deepEqual([long.fields[0][1].length, long.tooLong], [5000, false]);
+  assert.equal(describeTool('Write', { content: 'x'.repeat(20_001) }).tooLong, true);
+  assert.equal(describeTool('Write', Object.fromEntries(Array.from({ length: 41 }, (_, i) => [`k${i}`, 'v']))).tooLong, true);
 });
 
 test('bridge: read access allows only read tools, refuses the rest, and blocks every write tool', () => {
